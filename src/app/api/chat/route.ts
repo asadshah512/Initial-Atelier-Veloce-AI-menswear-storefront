@@ -1,0 +1,453 @@
+import { NextRequest } from "next/server";
+import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from "@google/genai";
+import { getAllProducts } from "@/lib/store-data";
+import { selectComplementaryProducts } from "@/lib/recommendations";
+import { prisma, isDatabaseConfigured } from "@/lib/prisma";
+import type { ProductDTO } from "@/lib/types";
+
+export const dynamic = "force-dynamic";
+
+interface IncomingMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+const STORE_POLICIES = `
+STORE POLICIES & SIZING GUIDE (Atelier Veloce Menswear):
+- Complimentary Express Shipping on all orders over $250; flat $15 courier delivery otherwise (2-3 business days).
+- 14-Day Tailored Returns: Unworn garments with tags intact may be returned or exchanged free of charge within 14 days of delivery.
+- Sizing Guide:
+  * S (Chest 36-38" / Jacket 36-38R / Waist 29-30")
+  * M (Chest 39-41" / Jacket 38-40R / Waist 31-32")
+  * L (Chest 42-44" / Jacket 42R / Waist 33-34")
+  * XL (Chest 45-47" / Jacket 44-46R / Waist 35-36")
+  * Tailoring note: Italian unstructured blazers run slightly trim; size up if between sizes or layering over heavy knitwear.
+`;
+
+const chatTools: FunctionDeclaration[] = [
+  {
+    name: "search_catalog",
+    description:
+      "Search the live Atelier Veloce menswear catalog for products, current dynamic prices, colors, and live stock availability.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: "Keyword such as blazer, white shirt, linen, loafers, burgundy, etc.",
+        },
+        category: {
+          type: Type.STRING,
+          description: "Optional category: Jackets, Shirts, Trousers, Ties, Belts, Loafers",
+        },
+        maxPrice: {
+          type: Type.NUMBER,
+          description: "Optional maximum price in USD",
+        },
+        inStockOnly: {
+          type: Type.BOOLEAN,
+          description: "If true, exclude out-of-stock products",
+        },
+      },
+    },
+  },
+  {
+    name: "compare_competitor_prices",
+    description:
+      "Compare Atelier Veloce's current dynamic price against tracked luxury menswear competitors (Savile & Co., Mr. Porter, SuitSupply, Nordstrom Men) for a specific product.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        productQuery: {
+          type: Type.STRING,
+          description: "Product name or slug to compare",
+        },
+      },
+      required: ["productQuery"],
+    },
+  },
+  {
+    name: "recommend_outfit",
+    description:
+      "Get 3 to 4 in-stock complementary menswear items that pair cleanly with a given garment based on tailoring rules and color harmony.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        productQuery: {
+          type: Type.STRING,
+          description: "Anchor product name or slug",
+        },
+      },
+      required: ["productQuery"],
+    },
+  },
+];
+
+function findProductByQuery(catalog: ProductDTO[], query: string): ProductDTO | undefined {
+  const q = query.trim().toLowerCase();
+  return (
+    catalog.find((p) => p.slug.toLowerCase() === q) ??
+    catalog.find((p) => p.name.toLowerCase().includes(q)) ??
+    catalog.find(
+      (p) =>
+        p.color.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q)
+    )
+  );
+}
+
+function executeChatTool(
+  name: string,
+  args: Record<string, unknown>,
+  catalog: ProductDTO[]
+): { result: Record<string, unknown>; matchedProducts: ProductDTO[] } {
+  if (name === "search_catalog") {
+    const query = String(args.query ?? "").toLowerCase().trim();
+    const category = String(args.category ?? "").toLowerCase().trim();
+    const maxPrice = typeof args.maxPrice === "number" ? args.maxPrice : undefined;
+    const inStockOnly = args.inStockOnly !== false;
+
+    const matches = catalog
+      .filter((item) => {
+        if (inStockOnly && item.stock <= 0) return false;
+        if (maxPrice !== undefined && item.currentPrice > maxPrice) return false;
+        if (category && !item.category.toLowerCase().includes(category)) return false;
+        if (query) {
+          const hay = `${item.name} ${item.category} ${item.subCategory} ${item.color} ${item.styleTag} ${item.fabric} ${item.description}`.toLowerCase();
+          const tokens = query.split(/\s+/).filter(Boolean);
+          return tokens.some((tok) => hay.includes(tok));
+        }
+        return true;
+      })
+      .slice(0, 4);
+
+    return {
+      result: {
+        count: matches.length,
+        items: matches.map((m) => ({
+          name: m.name,
+          slug: m.slug,
+          category: m.category,
+          color: m.color,
+          styleTag: m.styleTag,
+          currentPrice: m.currentPrice,
+          basePrice: m.basePrice,
+          stock: m.stock,
+        })),
+      },
+      matchedProducts: matches,
+    };
+  }
+
+  if (name === "compare_competitor_prices") {
+    const productQuery = String(args.productQuery ?? "");
+    const product = findProductByQuery(catalog, productQuery);
+    if (!product) {
+      return {
+        result: { found: false, message: `No product matched "${productQuery}".` },
+        matchedProducts: [],
+      };
+    }
+
+    const competitors = product.competitorPrices.map((cp) => ({
+      competitor: cp.competitorName,
+      price: cp.price,
+    }));
+    const lowestCompetitor =
+      competitors.length > 0 ? Math.min(...competitors.map((c) => c.price)) : null;
+
+    return {
+      result: {
+        found: true,
+        product: product.name,
+        slug: product.slug,
+        ourPrice: product.currentPrice,
+        basePrice: product.basePrice,
+        lowestCompetitorPrice: lowestCompetitor,
+        savingsVsLowest:
+          lowestCompetitor !== null
+            ? Math.round((lowestCompetitor - product.currentPrice) * 100) / 100
+            : 0,
+        competitors,
+      },
+      matchedProducts: [product],
+    };
+  }
+
+  if (name === "recommend_outfit") {
+    const productQuery = String(args.productQuery ?? "");
+    const anchor = findProductByQuery(catalog, productQuery);
+    if (!anchor) {
+      return {
+        result: { found: false, message: `No anchor product matched "${productQuery}".` },
+        matchedProducts: [],
+      };
+    }
+    const pairings = selectComplementaryProducts(anchor, catalog, 4);
+    return {
+      result: {
+        anchor: { name: anchor.name, slug: anchor.slug, color: anchor.color },
+        recommendations: pairings.map((p) => ({
+          name: p.name,
+          slug: p.slug,
+          category: p.category,
+          color: p.color,
+          currentPrice: p.currentPrice,
+          stock: p.stock,
+        })),
+      },
+      matchedProducts: pairings,
+    };
+  }
+
+  return { result: { error: `Unknown tool: ${name}` }, matchedProducts: [] };
+}
+
+async function persistChatTurn(
+  sessionId: string | undefined,
+  currentSlug: string | undefined,
+  userMessage: string,
+  assistantMessage: string
+) {
+  if (!isDatabaseConfigured() || !assistantMessage.trim()) return;
+  try {
+    let activeSessionId = sessionId;
+    if (!activeSessionId) {
+      const created = await prisma.chatSession.create({
+        data: { currentSlug: currentSlug ?? null },
+      });
+      activeSessionId = created.id;
+    } else {
+      await prisma.chatSession.upsert({
+        where: { id: activeSessionId },
+        update: { currentSlug: currentSlug ?? null },
+        create: { id: activeSessionId, currentSlug: currentSlug ?? null },
+      });
+    }
+
+    await prisma.chatMessage.createMany({
+      data: [
+        { sessionId: activeSessionId, role: "user", content: userMessage },
+        { sessionId: activeSessionId, role: "assistant", content: assistantMessage },
+      ],
+    });
+  } catch {
+    // Non-blocking analytics persistence
+  }
+}
+
+export async function POST(request: NextRequest) {
+  const encoder = new TextEncoder();
+
+  try {
+    const body = await request.json();
+    const messages = (body?.messages ?? []) as IncomingMessage[];
+    const currentSlug = body?.currentSlug as string | undefined;
+    const sessionId = body?.sessionId as string | undefined;
+
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return new Response(JSON.stringify({ error: "messages array is required" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    const { products: catalog } = await getAllProducts();
+    const activeProduct = currentSlug
+      ? catalog.find((p) => p.slug === currentSlug)
+      : undefined;
+
+    const lastUserMessage = messages[messages.length - 1]?.content ?? "";
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === "your-gemini-api-key-here") {
+      // Graceful fallback stream when API key is missing
+      const matched = activeProduct
+        ? selectComplementaryProducts(activeProduct, catalog, 3)
+        : catalog.slice(0, 3);
+
+      const fallbackReply = activeProduct
+        ? `Welcome to Atelier Veloce. You are currently viewing the **${activeProduct.name}** ($${activeProduct.currentPrice.toFixed(0)}, ${activeProduct.stock} in stock). Note: \`GEMINI_API_KEY\` is not configured yet, so live AI reasoning is in offline preview mode — I've highlighted three complementary pieces below that pair well with its ${activeProduct.color.toLowerCase()} palette.`
+        : `Welcome to Atelier Veloce. \`GEMINI_API_KEY\` is not configured in your environment yet, so I'm running in offline preview mode. You can still browse our catalog below, and enjoy complimentary express shipping over $250 with 14-day tailored returns.`;
+
+      const stream = new ReadableStream({
+        start(controller) {
+          const send = (obj: Record<string, unknown>) =>
+            controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+          send({
+            type: "warning",
+            message: "GEMINI_API_KEY missing — running offline concierge fallback.",
+          });
+          send({ type: "products", products: matched });
+          send({ type: "delta", text: fallbackReply });
+          send({ type: "done" });
+          controller.close();
+        },
+      });
+
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "application/x-ndjson; charset=utf-8",
+          "Cache-Control": "no-cache",
+        },
+      });
+    }
+
+    const catalogSnapshot = catalog
+      .map(
+        (p) =>
+          `- ${p.name} [slug:${p.slug}] | ${p.category} (${p.styleTag}, ${p.color}) | $${p.currentPrice.toFixed(2)} (base $${p.basePrice.toFixed(2)}) | stock: ${p.stock}`
+      )
+      .join("\n");
+
+    const systemInstruction = `You are the Atelier Veloce Store Concierge — a knowledgeable, refined luxury menswear advisor.
+Your goal is to help customers with sizing, fabric care, outfit pairings, live stock, and competitive price transparency.
+
+${STORE_POLICIES}
+
+CURRENTLY VIEWED PAGE CONTEXT:
+${
+  activeProduct
+    ? `Customer is currently viewing: "${activeProduct.name}" (slug: ${activeProduct.slug}, category: ${activeProduct.category}, color: ${activeProduct.color}, fabric: ${activeProduct.fabric}, currentPrice: $${activeProduct.currentPrice.toFixed(2)}, stock: ${activeProduct.stock}).`
+    : "Customer is browsing the main Atelier Veloce storefront."
+}
+
+LIVE CATALOG SNAPSHOT:
+${catalogSnapshot}
+
+INSTRUCTIONS:
+- Use your tools (search_catalog, compare_competitor_prices, recommend_outfit) whenever the customer asks about availability, pricing comparisons, product searches, or outfit pairings so interactive product cards appear in the chat!
+- Never invent stock counts, prices, or SKUs outside the live catalog.
+- Keep responses concise, tailored, and helpful (2-4 sentences unless detailed comparison is requested).`;
+
+    const contents: Content[] = messages.slice(-10).map((m) => ({
+      role: m.role === "assistant" ? "model" : "user",
+      parts: [{ text: m.content }],
+    }));
+
+    const ai = new GoogleGenAI({ apiKey });
+
+    const stream = new ReadableStream({
+      async start(controller) {
+        const send = (obj: Record<string, unknown>) =>
+          controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+
+        let fullAssistantText = "";
+        const surfacedProducts = new Map<string, ProductDTO>();
+
+        try {
+          // Up to 2 tool-calling rounds before final streamed answer
+          for (let round = 0; round < 2; round++) {
+            const response = await ai.models.generateContent({
+              model: "gemini-2.5-flash",
+              contents,
+              config: {
+                systemInstruction,
+                tools: [{ functionDeclarations: chatTools }],
+                temperature: 0.4,
+              },
+            });
+
+            const functionCalls = response.functionCalls;
+            if (!functionCalls || functionCalls.length === 0) {
+              // No tool call needed — emit text directly in clean chunks if already generated
+              const directText = response.text ?? "";
+              if (directText) {
+                fullAssistantText = directText;
+                const chunks = directText.match(/[\s\S]{1,36}/g) ?? [directText];
+                for (const chunk of chunks) {
+                  send({ type: "delta", text: chunk });
+                }
+              }
+              send({ type: "done" });
+              await persistChatTurn(sessionId, currentSlug, lastUserMessage, fullAssistantText);
+              controller.close();
+              return;
+            }
+
+            // Append model's tool call content to conversation history
+            const modelContent = response.candidates?.[0]?.content;
+            if (modelContent) {
+              contents.push(modelContent);
+            }
+
+            send({ type: "tool_status", label: "Checking live catalog & pricing..." });
+
+            const responseParts = functionCalls.map((call) => {
+              const exec = executeChatTool(
+                call.name ?? "",
+                (call.args ?? {}) as Record<string, unknown>,
+                catalog
+              );
+              for (const prod of exec.matchedProducts) {
+                surfacedProducts.set(prod.id, prod);
+              }
+              return {
+                functionResponse: {
+                  name: call.name ?? "",
+                  response: exec.result,
+                },
+              };
+            });
+
+            contents.push({
+              role: "user",
+              parts: responseParts,
+            });
+          }
+
+          if (surfacedProducts.size > 0) {
+            send({
+              type: "products",
+              products: Array.from(surfacedProducts.values()).slice(0, 4),
+            });
+          }
+
+          // Stream final natural-language answer
+          const streamResult = await ai.models.generateContentStream({
+            model: "gemini-2.5-flash",
+            contents,
+            config: {
+              systemInstruction,
+              temperature: 0.4,
+            },
+          });
+
+          for await (const chunk of streamResult) {
+            const deltaText = chunk.text;
+            if (deltaText) {
+              fullAssistantText += deltaText;
+              send({ type: "delta", text: deltaText });
+            }
+          }
+
+          send({ type: "done" });
+          await persistChatTurn(sessionId, currentSlug, lastUserMessage, fullAssistantText);
+          controller.close();
+        } catch (err) {
+          console.error("Gemini chat stream error:", err);
+          send({
+            type: "delta",
+            text: "I apologize — our AI concierge encountered a temporary connection issue. Please try again in a moment, or check our live catalog directly.",
+          });
+          send({ type: "done" });
+          controller.close();
+        }
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Cache-Control": "no-cache",
+      },
+    });
+  } catch (error) {
+    console.error("POST /api/chat error:", error);
+    return new Response(JSON.stringify({ error: "Chat service error" }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+}

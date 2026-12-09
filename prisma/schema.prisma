@@ -1,0 +1,84 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model Product {
+  id                 String            @id @default(cuid())
+  name               String
+  slug               String            @unique
+  description        String
+  category           String            // Jackets, Shirts, Trousers, Ties, Belts, Loafers
+  subCategory        String            @default("") // e.g., Dress Shirts, Casual Shirts, Blazers
+  styleTag           String            // formal, smart-casual, business-casual, evening
+  color              String
+  fabric             String            @default("")
+  imageUrl           String
+  costPrice          Float
+  basePrice          Float
+  currentPrice       Float
+  maxPriceCap        Float
+  minMarginPercent   Float             @default(20)
+  stock              Int
+  autoPricingEnabled Boolean           @default(true)
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  competitorPrices CompetitorPrice[]
+  priceLogs        PriceLog[]
+
+  @@index([category])
+  @@index([styleTag])
+}
+
+model CompetitorPrice {
+  id             String   @id @default(cuid())
+  productId      String
+  product        Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  competitorName String
+  price          Float
+  url            String?
+  updatedAt      DateTime @updatedAt
+
+  @@unique([productId, competitorName])
+  @@index([productId])
+}
+
+model PriceLog {
+  id              String   @id @default(cuid())
+  productId       String
+  product         Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  oldPrice        Float
+  newPrice        Float
+  competitorPrice Float?
+  triggerType     String   // CRON, MANUAL, SIMULATION
+  reason          String
+  createdAt       DateTime @default(now())
+
+  @@index([productId])
+  @@index([createdAt])
+}
+
+model ChatSession {
+  id          String        @id @default(cuid())
+  currentSlug String?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  messages    ChatMessage[]
+}
+
+model ChatMessage {
+  id        String      @id @default(cuid())
+  sessionId String
+  session   ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  role      String      // user, assistant
+  content   String
+  createdAt DateTime    @default(now())
+
+  @@index([sessionId])
+}
