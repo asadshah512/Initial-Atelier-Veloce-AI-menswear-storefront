@@ -19,6 +19,9 @@ import {
   Pencil,
   Check,
   X,
+  Plus,
+  Trash2,
+  ImageIcon,
 } from "lucide-react";
 import type {
   OrderDTO,
@@ -28,6 +31,7 @@ import type {
   RepriceRunResponse,
 } from "@/lib/types";
 import { computeMinMarginFloor } from "@/lib/pricing";
+import { ProductFormModal } from "./ProductFormModal";
 
 interface AdminDashboardClientProps {
   initialProducts: ProductDTO[];
@@ -72,6 +76,8 @@ export function AdminDashboardClient({
   const [draftCap, setDraftCap] = useState<string>("");
   const [draftAutoPricing, setDraftAutoPricing] = useState<boolean>(true);
   const [savingRowId, setSavingRowId] = useState<string | null>(null);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [modalProduct, setModalProduct] = useState<ProductDTO | null>(null);
   const [bannerMessage, setBannerMessage] = useState<{
     type: "success" | "error";
     text: string;
@@ -233,6 +239,70 @@ export function AdminDashboardClient({
       });
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const openAddProductModal = () => {
+    setModalProduct(null);
+    setModalOpen(true);
+  };
+
+  const openEditProductModal = (product: ProductDTO) => {
+    setModalProduct(product);
+    setModalOpen(true);
+  };
+
+  const handleProductSaved = async (
+    saved: ProductDTO,
+    mode: "create" | "edit"
+  ) => {
+    if (mode === "create") {
+      setProducts((prev) => [saved, ...prev]);
+      setBannerMessage({
+        type: "success",
+        text: `Published "${saved.name}" ($${saved.currentPrice.toFixed(2)}, ${saved.stock} units) to your storefront.`,
+      });
+    } else {
+      setProducts((prev) =>
+        prev.map((p) => (p.id === saved.id ? saved : p))
+      );
+      setBannerMessage({
+        type: "success",
+        text: `Updated "${saved.name}" details, image, and pricing.`,
+      });
+    }
+    await refreshData();
+    router.refresh();
+  };
+
+  const handleDeleteProduct = async (product: ProductDTO) => {
+    if (!window.confirm(`Delete "${product.name}" from the catalog?`)) {
+      return;
+    }
+    setBannerMessage(null);
+    try {
+      const res = await fetch(
+        `/api/products?productId=${encodeURIComponent(product.id)}`,
+        {
+          method: "DELETE",
+          headers: { "x-admin-passcode": passcode },
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error ?? "Failed to delete product");
+      }
+      setProducts((prev) => prev.filter((p) => p.id !== product.id));
+      router.refresh();
+      setBannerMessage({
+        type: "success",
+        text: `Removed "${product.name}" from catalog.`,
+      });
+    } catch (err) {
+      setBannerMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Could not delete product",
+      });
     }
   };
 
@@ -438,6 +508,16 @@ export function AdminDashboardClient({
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
+            onClick={openAddProductModal}
+            disabled={busyAction !== null || usingFallback}
+            className="inline-flex items-center gap-2 rounded-full bg-brass px-4 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] text-white transition-all hover:bg-charcoal disabled:opacity-50"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Add Product</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleSimulateMarket}
             disabled={busyAction !== null || usingFallback}
             className="inline-flex items-center gap-2 rounded-full border border-charcoal bg-white px-4 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] text-charcoal transition-all hover:bg-alabaster disabled:opacity-50"
@@ -634,13 +714,24 @@ export function AdminDashboardClient({
 
       {/* Product Pricing Matrix Table */}
       <div className="mt-8 overflow-hidden rounded-2xl border border-zinc-200 bg-white">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-6 py-4">
-          <h2 className="font-serif text-2xl font-medium text-charcoal">
-            Live Catalog &amp; Competitor Price Matrix
-          </h2>
-          <p className="text-xs text-zinc-500">
-            Click any SKU&apos;s <span className="font-medium text-charcoal">Edit</span> button (or status pill) to update units, price, cap, or active status
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 px-6 py-4">
+          <div>
+            <h2 className="font-serif text-2xl font-medium text-charcoal">
+              Live Catalog &amp; Competitor Price Matrix
+            </h2>
+            <p className="text-xs text-zinc-500">
+              Use <span className="font-medium text-charcoal">Edit</span> for quick price/stock/status changes, or <span className="font-medium text-charcoal">Details</span> to update photo &amp; description
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={openAddProductModal}
+            disabled={usingFallback}
+            className="inline-flex items-center gap-1.5 rounded-full bg-charcoal px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-ivory transition-colors hover:bg-brass disabled:opacity-40"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>New Garment</span>
+          </button>
         </div>
 
         <div className="overflow-x-auto">
@@ -848,15 +939,38 @@ export function AdminDashboardClient({
                           </button>
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => startEditingRow(product)}
-                          disabled={usingFallback}
-                          className="inline-flex items-center gap-1 rounded-full border border-zinc-300 bg-white px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-700 transition-colors hover:border-charcoal hover:text-charcoal disabled:opacity-40"
-                        >
-                          <Pencil className="h-3 w-3" />
-                          <span>Edit</span>
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => startEditingRow(product)}
+                            disabled={usingFallback}
+                            title="Quick edit price, units & active status"
+                            className="inline-flex items-center gap-1 rounded-full border border-zinc-300 bg-white px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-700 transition-colors hover:border-charcoal hover:text-charcoal disabled:opacity-40"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditProductModal(product)}
+                            disabled={usingFallback}
+                            title="Edit photo, details & full pricing"
+                            className="inline-flex items-center gap-1 rounded-full border border-zinc-300 bg-white px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-700 transition-colors hover:border-brass hover:text-brass disabled:opacity-40"
+                          >
+                            <ImageIcon className="h-3 w-3" />
+                            <span>Details</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteProduct(product)}
+                            disabled={usingFallback}
+                            aria-label={`Delete ${product.name}`}
+                            title="Delete product"
+                            className="inline-flex items-center rounded-full border border-zinc-200 bg-white p-1.5 text-zinc-400 transition-colors hover:border-red-300 hover:text-red-600 disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -1050,6 +1164,14 @@ export function AdminDashboardClient({
           </div>
         )}
       </div>
+
+      <ProductFormModal
+        isOpen={modalOpen}
+        editingProduct={modalProduct}
+        passcode={passcode}
+        onClose={() => setModalOpen(false)}
+        onSaved={handleProductSaved}
+      />
     </div>
   );
 }
