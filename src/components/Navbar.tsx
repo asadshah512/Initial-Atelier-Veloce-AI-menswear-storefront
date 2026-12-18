@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { ShoppingBag, SlidersHorizontal } from "lucide-react";
+import { ShoppingBag, SlidersHorizontal, PackageSearch } from "lucide-react";
 import { useCart } from "@/context/CartContext";
 
 export function Navbar() {
@@ -45,10 +45,33 @@ export function Navbar() {
             >
               Accessories
             </Link>
+            <Link
+              href="/track-order"
+              className={`text-xs font-medium uppercase tracking-[0.16em] transition-colors ${
+                pathname === "/track-order"
+                  ? "text-charcoal underline decoration-brass underline-offset-8"
+                  : "text-zinc-500 hover:text-charcoal"
+              }`}
+            >
+              Track Order
+            </Link>
           </nav>
         </div>
 
-        <div className="flex items-center gap-3 sm:gap-5">
+        <div className="flex items-center gap-2.5 sm:gap-4">
+          <Link
+            href="/track-order"
+            aria-label="Track order"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium uppercase tracking-[0.12em] transition-all md:hidden ${
+              pathname === "/track-order"
+                ? "border-charcoal bg-charcoal text-ivory"
+                : "border-zinc-300 bg-white/70 text-zinc-700 hover:border-charcoal hover:text-charcoal"
+            }`}
+          >
+            <PackageSearch className="h-3.5 w-3.5" />
+            <span>Track</span>
+          </Link>
+
           <Link
             href="/admin"
             className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium uppercase tracking-[0.12em] transition-all ${

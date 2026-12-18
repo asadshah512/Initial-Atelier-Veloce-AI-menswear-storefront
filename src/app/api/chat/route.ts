@@ -82,6 +82,25 @@ const chatTools: FunctionDeclaration[] = [
       required: ["productQuery"],
     },
   },
+  {
+    name: "track_order",
+    description:
+      "Look up live fulfillment status and items for a customer order using both the orderNumber (e.g. AV-123456-789) and customerEmail.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        orderNumber: {
+          type: Type.STRING,
+          description: "Order number such as AV-123456-789",
+        },
+        email: {
+          type: Type.STRING,
+          description: "Customer confirmation email address",
+        },
+      },
+      required: ["orderNumber", "email"],
+    },
+  },
 ];
 
 function findProductByQuery(catalog: ProductDTO[], query: string): ProductDTO | undefined {
@@ -98,11 +117,11 @@ function findProductByQuery(catalog: ProductDTO[], query: string): ProductDTO | 
   );
 }
 
-function executeChatTool(
+async function executeChatTool(
   name: string,
   args: Record<string, unknown>,
   catalog: ProductDTO[]
-): { result: Record<string, unknown>; matchedProducts: ProductDTO[] } {
+): Promise<{ result: Record<string, unknown>; matchedProducts: ProductDTO[] }> {
   if (name === "search_catalog") {
     const query = String(args.query ?? "").toLowerCase().trim();
     const category = String(args.category ?? "").toLowerCase().trim();
@@ -202,6 +221,66 @@ function executeChatTool(
     };
   }
 
+  if (name === "track_order") {
+    const orderNumber = String(args.orderNumber ?? "").trim().toUpperCase();
+    const email = String(args.email ?? "").trim().toLowerCase();
+    if (!orderNumber || !email) {
+      return {
+        result: {
+          found: false,
+          message: "Ask the customer for both their order number and confirmation email, or direct them to /track-order.",
+        },
+        matchedProducts: [],
+      };
+    }
+    if (!isDatabaseConfigured()) {
+      return {
+        result: { found: false, message: "Order database is not connected." },
+        matchedProducts: [],
+      };
+    }
+    try {
+      const order = await prisma.order.findFirst({
+        where: {
+          orderNumber: { equals: orderNumber, mode: "insensitive" },
+          customerEmail: { equals: email, mode: "insensitive" },
+        },
+        include: { items: true },
+      });
+      if (!order) {
+        return {
+          result: {
+            found: false,
+            message: `No order matched ${orderNumber} for ${email}. Suggest checking /track-order.`,
+          },
+          matchedProducts: [],
+        };
+      }
+      return {
+        result: {
+          found: true,
+          orderNumber: order.orderNumber,
+          status: order.status,
+          total: order.total,
+          placedAt: order.createdAt.toISOString(),
+          updatedAt: order.updatedAt.toISOString(),
+          items: order.items.map((i) => ({
+            name: i.name,
+            size: i.size,
+            quantity: i.quantity,
+            price: i.price,
+          })),
+        },
+        matchedProducts: [],
+      };
+    } catch {
+      return {
+        result: { found: false, message: "Unable to query order tracking right now." },
+        matchedProducts: [],
+      };
+    }
+  }
+
   return { result: { error: `Unknown tool: ${name}` }, matchedProducts: [] };
 }
 
@@ -219,7 +298,14 @@ function buildSmartFallbackReply(
     };
   }
 
-  const matched = executeChatTool("search_catalog", { query }, catalog).matchedProducts;
+  const matched = catalog
+    .filter((item) => {
+      if (item.stock <= 0) return false;
+      const hay = `${item.name} ${item.category} ${item.subCategory} ${item.color} ${item.styleTag} ${item.fabric} ${item.description}`.toLowerCase();
+      const tokens = q.split(/\s+/).filter(Boolean);
+      return tokens.some((tok) => hay.includes(tok));
+    })
+    .slice(0, 4);
   const target = activeProduct ?? matched[0];
 
   if ((q.includes("pair") || q.includes("match") || q.includes("outfit") || q.includes("wear")) && target) {
@@ -378,8 +464,9 @@ LIVE CATALOG SNAPSHOT:
 ${catalogSnapshot}
 
 INSTRUCTIONS:
-- Use your tools (search_catalog, compare_competitor_prices, recommend_outfit) whenever the customer asks about availability, pricing comparisons, product searches, or outfit pairings so interactive product cards appear in the chat!
-- Never invent stock counts, prices, or SKUs outside the live catalog.
+- Use your tools (search_catalog, compare_competitor_prices, recommend_outfit, track_order) whenever the customer asks about availability, pricing comparisons, product searches, outfit pairings, or tracking an existing order!
+- For order tracking, if they don't provide both their order number (e.g. AV-...) and confirmation email, ask for them or point them to the Track Order page (/track-order).
+- Never invent stock counts, prices, order statuses, or SKUs outside the live catalog/database.
 - Keep responses concise, tailored, and helpful (2-4 sentences unless detailed comparison is requested).`;
 
     // Gemini API requires contents to start with a 'user' turn and alternate user/model
@@ -458,23 +545,25 @@ INSTRUCTIONS:
 
           send({ type: "tool_status", label: "Checking live catalog & pricing..." });
 
-          const responseParts = functionCalls.map((call) => {
-            const exec = executeChatTool(
-              call.name ?? "",
-              (call.args ?? {}) as Record<string, unknown>,
-              catalog
-            );
-            for (const prod of exec.matchedProducts) {
-              surfacedProducts.set(prod.id, prod);
-            }
-            return {
-              functionResponse: {
-                ...(call.id ? { id: call.id } : {}),
-                name: call.name ?? "",
-                response: exec.result,
-              },
-            };
-          });
+          const responseParts = await Promise.all(
+            functionCalls.map(async (call) => {
+              const exec = await executeChatTool(
+                call.name ?? "",
+                (call.args ?? {}) as Record<string, unknown>,
+                catalog
+              );
+              for (const prod of exec.matchedProducts) {
+                surfacedProducts.set(prod.id, prod);
+              }
+              return {
+                functionResponse: {
+                  ...(call.id ? { id: call.id } : {}),
+                  name: call.name ?? "",
+                  response: exec.result,
+                },
+              };
+            })
+          );
 
           contents.push({
             role: "user",

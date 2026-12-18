@@ -79,7 +79,20 @@ export function CartDrawer() {
         throw new Error(data.error ?? "Unable to place order.");
       }
 
-      setConfirmedOrder(data.order as OrderDTO);
+      const placed = data.order as OrderDTO;
+      try {
+        window.localStorage.setItem(
+          "atelier_veloce_last_order_v1",
+          JSON.stringify({
+            orderNumber: placed.orderNumber,
+            email: placed.customerEmail,
+          })
+        );
+      } catch {
+        // Ignore storage errors
+      }
+
+      setConfirmedOrder(placed);
       setStep("confirmed");
       clearCart();
       setCustomerName("");
@@ -208,13 +221,25 @@ export function CartDrawer() {
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={handleClose}
-                className="mt-6 w-full rounded-full bg-charcoal py-3 text-xs font-medium uppercase tracking-[0.16em] text-ivory hover:bg-obsidian"
-              >
-                Continue Browsing
-              </button>
+              <div className="mt-6 flex flex-col gap-2.5">
+                <Link
+                  href={`/track-order?orderNumber=${encodeURIComponent(
+                    confirmedOrder.orderNumber
+                  )}&email=${encodeURIComponent(confirmedOrder.customerEmail)}`}
+                  onClick={handleClose}
+                  className="flex w-full items-center justify-center gap-2 rounded-full bg-brass py-3 text-xs font-medium uppercase tracking-[0.16em] text-white transition-colors hover:bg-charcoal"
+                >
+                  <span>Track Order Status</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  className="w-full rounded-full bg-charcoal py-3 text-xs font-medium uppercase tracking-[0.16em] text-ivory hover:bg-obsidian"
+                >
+                  Continue Browsing
+                </button>
+              </div>
             </div>
           ) : items.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center text-center">

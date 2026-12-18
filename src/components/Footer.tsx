@@ -20,7 +20,11 @@ export function Footer() {
           <ul className="mt-3 space-y-1.5">
             <li>Complimentary Express Shipping over $250</li>
             <li>14-Day Tailored Returns &amp; Exchanges</li>
-            <li>Live Market Price Transparency</li>
+            <li>
+              <Link href="/track-order" className="hover:text-charcoal hover:underline">
+                Track Your Order Status
+              </Link>
+            </li>
           </ul>
         </div>
 
