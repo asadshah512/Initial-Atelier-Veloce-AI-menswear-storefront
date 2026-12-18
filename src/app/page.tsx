@@ -5,7 +5,7 @@ import { StorefrontClient } from "@/components/StorefrontClient";
 export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
-  const { products, usingFallback } = await getAllProducts();
+  const { products, usingFallback, dbError } = await getAllProducts();
 
   return (
     <Suspense
@@ -15,7 +15,11 @@ export default async function HomePage() {
         </div>
       }
     >
-      <StorefrontClient initialProducts={products} usingFallback={usingFallback} />
+      <StorefrontClient
+        initialProducts={products}
+        usingFallback={usingFallback}
+        dbError={dbError}
+      />
     </Suspense>
   );
 }

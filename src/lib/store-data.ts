@@ -1,6 +1,7 @@
 import { prisma, isDatabaseConfigured } from "./prisma";
+import { ensureDatabaseInitialized } from "./db-init";
 import { SEED_PRODUCTS } from "./catalog-data";
-import type { CompetitorPriceDTO, PriceLogDTO, ProductDTO } from "./types";
+import type { CompetitorPriceDTO, OrderDTO, PriceLogDTO, ProductDTO } from "./types";
 
 function serializeProduct(record: {
   id: string;
@@ -98,11 +99,21 @@ export function getFallbackCatalog(): ProductDTO[] {
 export async function getAllProducts(options?: {
   category?: string;
   search?: string;
-}): Promise<{ products: ProductDTO[]; usingFallback: boolean }> {
+}): Promise<{ products: ProductDTO[]; usingFallback: boolean; dbError?: string }> {
   if (!isDatabaseConfigured()) {
     return {
       products: filterFallback(getFallbackCatalog(), options),
       usingFallback: true,
+      dbError: "DATABASE_URL is not configured in environment variables.",
+    };
+  }
+
+  const init = await ensureDatabaseInitialized();
+  if (!init.ok) {
+    return {
+      products: filterFallback(getFallbackCatalog(), options),
+      usingFallback: true,
+      dbError: init.error,
     };
   }
 
@@ -139,6 +150,7 @@ export async function getAllProducts(options?: {
       return {
         products: getFallbackCatalog(),
         usingFallback: true,
+        dbError: "Database connected, but catalog table is empty.",
       };
     }
 
@@ -147,10 +159,12 @@ export async function getAllProducts(options?: {
       usingFallback: false,
     };
   } catch (error) {
+    const message = error instanceof Error ? error.message : "Database query failed";
     console.warn("Database query failed, falling back to snapshot catalog:", error);
     return {
       products: filterFallback(getFallbackCatalog(), options),
       usingFallback: true,
+      dbError: message,
     };
   }
 }
@@ -193,6 +207,12 @@ export async function getProductBySlug(
     return { product: found, usingFallback: true };
   }
 
+  const init = await ensureDatabaseInitialized();
+  if (!init.ok) {
+    const found = getFallbackCatalog().find((p) => p.slug === slug) ?? null;
+    return { product: found, usingFallback: true };
+  }
+
   try {
     const record = await prisma.product.findUnique({
       where: { slug },
@@ -217,6 +237,9 @@ export async function getRecentPriceLogs(limit = 40): Promise<PriceLogDTO[]> {
   if (!isDatabaseConfigured()) {
     return [];
   }
+  const init = await ensureDatabaseInitialized();
+  if (!init.ok) return [];
+
   try {
     const logs = await prisma.priceLog.findMany({
       take: limit,
@@ -236,6 +259,38 @@ export async function getRecentPriceLogs(limit = 40): Promise<PriceLogDTO[]> {
       triggerType: l.triggerType,
       reason: l.reason,
       createdAt: l.createdAt.toISOString(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function getRecentOrders(limit = 50): Promise<OrderDTO[]> {
+  if (!isDatabaseConfigured()) {
+    return [];
+  }
+  const init = await ensureDatabaseInitialized();
+  if (!init.ok) return [];
+
+  try {
+    const orders = await prisma.order.findMany({
+      take: limit,
+      orderBy: { createdAt: "desc" },
+      include: { items: true },
+    });
+    return orders.map((o) => ({
+      id: o.id,
+      orderNumber: o.orderNumber,
+      customerName: o.customerName,
+      customerEmail: o.customerEmail,
+      shippingAddress: o.shippingAddress,
+      subtotal: o.subtotal,
+      shippingCost: o.shippingCost,
+      total: o.total,
+      status: o.status,
+      createdAt: o.createdAt.toISOString(),
+      updatedAt: o.updatedAt.toISOString(),
+      items: o.items,
     }));
   } catch {
     return [];

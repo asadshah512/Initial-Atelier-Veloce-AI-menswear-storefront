@@ -1,4 +1,5 @@
 import { prisma, isDatabaseConfigured } from "./prisma";
+import { ensureDatabaseInitialized } from "./db-init";
 import { evaluateDynamicPrice, roundCents } from "./pricing";
 import type { RepriceItemResult, RepriceRunResponse } from "./types";
 
@@ -8,6 +9,11 @@ export async function runRepriceEngine(
 ): Promise<RepriceRunResponse> {
   if (!isDatabaseConfigured()) {
     throw new Error("DATABASE_URL is not configured. Connect PostgreSQL to run dynamic repricing.");
+  }
+
+  const init = await ensureDatabaseInitialized();
+  if (!init.ok) {
+    throw new Error(init.error ?? "Database initialization failed.");
   }
 
   const products = await prisma.product.findMany({
@@ -81,6 +87,11 @@ export async function simulateMarketFluctuations(): Promise<{
 }> {
   if (!isDatabaseConfigured()) {
     throw new Error("DATABASE_URL is not configured. Connect PostgreSQL to simulate market changes.");
+  }
+
+  const init = await ensureDatabaseInitialized();
+  if (!init.ok) {
+    throw new Error(init.error ?? "Database initialization failed.");
   }
 
   const competitors = await prisma.competitorPrice.findMany({

@@ -18,6 +18,7 @@ import { ProductImage } from "./ProductImage";
 interface StorefrontClientProps {
   initialProducts: ProductDTO[];
   usingFallback: boolean;
+  dbError?: string;
 }
 
 const CATEGORIES: StoreFilterCategory[] = [
@@ -31,10 +32,12 @@ const CATEGORIES: StoreFilterCategory[] = [
 export function StorefrontClient({
   initialProducts,
   usingFallback,
+  dbError,
 }: StorefrontClientProps) {
   const searchParams = useSearchParams();
   const initialCatParam = searchParams.get("category");
 
+  const [products, setProducts] = useState<ProductDTO[]>(initialProducts);
   const [selectedCategory, setSelectedCategory] = useState<StoreFilterCategory>(
     CATEGORIES.includes(initialCatParam as StoreFilterCategory)
       ? (initialCatParam as StoreFilterCategory)
@@ -45,6 +48,25 @@ export function StorefrontClient({
   const [priceDropsOnly, setPriceDropsOnly] = useState(false);
 
   useEffect(() => {
+    setProducts(initialProducts);
+  }, [initialProducts]);
+
+  useEffect(() => {
+    const onOrderPlaced = () => {
+      fetch("/api/products")
+        .then((res) => res.json())
+        .then((data) => {
+          if (Array.isArray(data.products)) {
+            setProducts(data.products);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("atelier-order-placed", onOrderPlaced);
+    return () => window.removeEventListener("atelier-order-placed", onOrderPlaced);
+  }, []);
+
+  useEffect(() => {
     const paramCat = searchParams.get("category");
     if (paramCat && CATEGORIES.includes(paramCat as StoreFilterCategory)) {
       setSelectedCategory(paramCat as StoreFilterCategory);
@@ -52,7 +74,7 @@ export function StorefrontClient({
   }, [searchParams]);
 
   const filteredProducts = useMemo(() => {
-    let list = [...initialProducts];
+    let list = [...products];
 
     if (selectedCategory !== "All") {
       if (selectedCategory === "Accessories") {
@@ -88,9 +110,9 @@ export function StorefrontClient({
     }
 
     return list;
-  }, [initialProducts, selectedCategory, searchQuery, sortBy, priceDropsOnly]);
+  }, [products, selectedCategory, searchQuery, sortBy, priceDropsOnly]);
 
-  const discountedCount = initialProducts.filter(
+  const discountedCount = products.filter(
     (p) => p.currentPrice < p.basePrice
   ).length;
 
@@ -131,7 +153,7 @@ export function StorefrontClient({
 
             <div className="mt-10 grid max-w-lg grid-cols-3 gap-6 border-t border-white/10 pt-6 text-xs">
               <div>
-                <p className="font-serif text-2xl text-ivory">{initialProducts.length}</p>
+                <p className="font-serif text-2xl text-ivory">{products.length}</p>
                 <p className="mt-0.5 text-zinc-400">Curated Garments</p>
               </div>
               <div>
@@ -176,7 +198,7 @@ export function StorefrontClient({
         <div className="border-b border-amber-200 bg-amber-50/90 px-4 py-2.5 text-center text-xs text-amber-900">
           <span className="inline-flex items-center gap-2 font-medium">
             <Database className="h-3.5 w-3.5" />
-            Preview Catalog Active: Configure <code className="rounded bg-amber-100 px-1 py-0.5">DATABASE_URL</code> and run <code className="rounded bg-amber-100 px-1 py-0.5">npx prisma db push &amp;&amp; npx prisma db seed</code> for live PostgreSQL persistence.
+            Preview Catalog Active: {dbError ?? "Configure DATABASE_URL in Vercel Environment Variables to enable live PostgreSQL persistence."}
           </span>
         </div>
       )}
@@ -305,11 +327,15 @@ export function StorefrontClient({
                       )}
                     </div>
 
-                    {isLowStock && (
+                    {product.stock === 0 ? (
+                      <span className="absolute bottom-3 left-3 rounded-full bg-red-900/90 px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-red-50 backdrop-blur-xs">
+                        Sold Out
+                      </span>
+                    ) : isLowStock ? (
                       <span className="absolute bottom-3 left-3 rounded-full bg-amber-950/85 px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-amber-100 backdrop-blur-xs">
                         Only {product.stock} Left
                       </span>
-                    )}
+                    ) : null}
                   </div>
 
                   <div className="mt-3.5 flex flex-1 flex-col justify-between">

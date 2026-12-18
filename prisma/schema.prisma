@@ -31,6 +31,7 @@ model Product {
 
   competitorPrices CompetitorPrice[]
   priceLogs        PriceLog[]
+  orderItems       OrderItem[]
 
   @@index([category])
   @@index([styleTag])
@@ -62,6 +63,42 @@ model PriceLog {
 
   @@index([productId])
   @@index([createdAt])
+}
+
+model Order {
+  id              String      @id @default(cuid())
+  orderNumber     String      @unique
+  customerName    String
+  customerEmail   String
+  shippingAddress String
+  subtotal        Float
+  shippingCost    Float
+  total           Float
+  status          String      @default("CONFIRMED") // CONFIRMED, PROCESSING, SHIPPED, DELIVERED
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  items           OrderItem[]
+
+  @@index([createdAt])
+  @@index([status])
+}
+
+model OrderItem {
+  id        String  @id @default(cuid())
+  orderId   String
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  name      String
+  slug      String
+  size      String
+  color     String
+  price     Float
+  quantity  Int
+
+  @@index([orderId])
+  @@index([productId])
 }
 
 model ChatSession {

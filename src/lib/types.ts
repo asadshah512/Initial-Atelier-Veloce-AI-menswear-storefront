@@ -35,6 +35,35 @@ export interface PriceLogDTO {
   createdAt: string;
 }
 
+export interface OrderItemDTO {
+  id: string;
+  orderId: string;
+  productId: string;
+  name: string;
+  slug: string;
+  size: string;
+  color: string;
+  price: number;
+  quantity: number;
+}
+
+export type OrderStatus = "CONFIRMED" | "PROCESSING" | "SHIPPED" | "DELIVERED";
+
+export interface OrderDTO {
+  id: string;
+  orderNumber: string;
+  customerName: string;
+  customerEmail: string;
+  shippingAddress: string;
+  subtotal: number;
+  shippingCost: number;
+  total: number;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  items: OrderItemDTO[];
+}
+
 export interface ProductDTO {
   id: string;
   name: string;

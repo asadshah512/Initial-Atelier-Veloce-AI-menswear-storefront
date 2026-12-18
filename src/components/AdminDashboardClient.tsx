@@ -16,19 +16,36 @@ import {
   DollarSign,
   Package,
 } from "lucide-react";
-import type { PriceLogDTO, ProductDTO, RepriceRunResponse } from "@/lib/types";
+import type {
+  OrderDTO,
+  OrderStatus,
+  PriceLogDTO,
+  ProductDTO,
+  RepriceRunResponse,
+} from "@/lib/types";
 import { computeMinMarginFloor } from "@/lib/pricing";
 
 interface AdminDashboardClientProps {
   initialProducts: ProductDTO[];
   initialLogs: PriceLogDTO[];
+  initialOrders: OrderDTO[];
   usingFallback: boolean;
+  dbError?: string;
 }
+
+const ORDER_STATUSES: OrderStatus[] = [
+  "CONFIRMED",
+  "PROCESSING",
+  "SHIPPED",
+  "DELIVERED",
+];
 
 export function AdminDashboardClient({
   initialProducts,
   initialLogs,
-  usingFallback,
+  initialOrders,
+  usingFallback: initialUsingFallback,
+  dbError: initialDbError,
 }: AdminDashboardClientProps) {
   const [passcode, setPasscode] = useState("");
   const [authenticated, setAuthenticated] = useState(false);
@@ -37,8 +54,13 @@ export function AdminDashboardClient({
 
   const [products, setProducts] = useState<ProductDTO[]>(initialProducts);
   const [logs, setLogs] = useState<PriceLogDTO[]>(initialLogs);
+  const [orders, setOrders] = useState<OrderDTO[]>(initialOrders);
+  const [usingFallback, setUsingFallback] = useState<boolean>(initialUsingFallback);
+  const [dbError, setDbError] = useState<string | undefined>(initialDbError);
   const [selectedSlug, setSelectedSlug] = useState<string>("all");
-  const [busyAction, setBusyAction] = useState<"simulate" | "reprice" | null>(null);
+  const [busyAction, setBusyAction] = useState<
+    "simulate" | "reprice" | "setup" | null
+  >(null);
   const [bannerMessage, setBannerMessage] = useState<{
     type: "success" | "error";
     text: string;
@@ -66,19 +88,80 @@ export function AdminDashboardClient({
   };
 
   const refreshData = async () => {
-    const [prodRes, logRes] = await Promise.all([
+    const [prodRes, logRes, ordRes] = await Promise.all([
       fetch("/api/products"),
       fetch("/api/pricing/logs?limit=50", {
+        headers: { "x-admin-passcode": passcode },
+      }),
+      fetch("/api/orders", {
         headers: { "x-admin-passcode": passcode },
       }),
     ]);
     if (prodRes.ok) {
       const prodData = await prodRes.json();
       if (Array.isArray(prodData.products)) setProducts(prodData.products);
+      setUsingFallback(Boolean(prodData.usingFallback));
+      setDbError(prodData.dbError);
     }
     if (logRes.ok) {
       const logData = await logRes.json();
       if (Array.isArray(logData.logs)) setLogs(logData.logs);
+    }
+    if (ordRes.ok) {
+      const ordData = await ordRes.json();
+      if (Array.isArray(ordData.orders)) setOrders(ordData.orders);
+    }
+  };
+
+  const handleInitializeDatabase = async () => {
+    setBusyAction("setup");
+    setBannerMessage(null);
+    try {
+      const res = await fetch("/api/admin/setup", {
+        method: "POST",
+        headers: { "x-admin-passcode": passcode },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error ?? "Database initialization failed");
+      }
+      await refreshData();
+      setBannerMessage({
+        type: "success",
+        text: `PostgreSQL connected & synced (${data.productCount} SKUs active).`,
+      });
+    } catch (err) {
+      setBannerMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Database setup failed",
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUpdateOrderStatus = async (orderId: string, status: OrderStatus) => {
+    try {
+      const res = await fetch("/api/orders", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "x-admin-passcode": passcode,
+        },
+        body: JSON.stringify({ orderId, status }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error ?? "Failed to update order status");
+      }
+      setOrders((prev) =>
+        prev.map((o) => (o.id === orderId ? { ...o, status } : o))
+      );
+    } catch (err) {
+      setBannerMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Unable to update order status",
+      });
     }
   };
 
@@ -315,11 +398,27 @@ export function AdminDashboardClient({
       )}
 
       {usingFallback && (
-        <div className="mt-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-          <AlertTriangle className="h-4 w-4 shrink-0" />
-          <span>
-            PostgreSQL is not connected yet — live market simulation and price log writes are disabled until <code className="rounded bg-amber-100 px-1 py-0.5">DATABASE_URL</code> is configured and <code className="rounded bg-amber-100 px-1 py-0.5">prisma db push &amp;&amp; prisma db seed</code> is run.
-          </span>
+        <div className="mt-4 flex flex-col justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 sm:flex-row sm:items-center">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div>
+              <p className="font-semibold">
+                PostgreSQL is not connected or initialized yet.
+              </p>
+              <p className="mt-0.5 text-amber-800">
+                {dbError ??
+                  "Add DATABASE_URL in Vercel Environment Variables, then click Sync Database."}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleInitializeDatabase}
+            disabled={busyAction !== null}
+            className="shrink-0 rounded-full bg-amber-900 px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-amber-50 hover:bg-amber-950 disabled:opacity-50"
+          >
+            {busyAction === "setup" ? "Connecting..." : "Initialize & Sync DB"}
+          </button>
         </div>
       )}
 
@@ -565,6 +664,103 @@ export function AdminDashboardClient({
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* Incoming Customer Orders */}
+      <div className="mt-8 overflow-hidden rounded-2xl border border-zinc-200 bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 px-6 py-4">
+          <div>
+            <h2 className="font-serif text-2xl font-medium text-charcoal">
+              Received Customer Orders
+            </h2>
+            <p className="text-xs text-zinc-500">
+              Orders placed via Express Checkout automatically decrement live inventory
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={refreshData}
+              className="rounded-full border border-zinc-300 px-3 py-1 text-[11px] font-medium text-zinc-700 hover:border-charcoal hover:text-charcoal"
+            >
+              Refresh Orders
+            </button>
+            <span className="rounded-full bg-alabaster px-3 py-1 text-[11px] font-medium text-zinc-600">
+              {orders.length} order{orders.length === 1 ? "" : "s"}
+            </span>
+          </div>
+        </div>
+
+        {orders.length === 0 ? (
+          <div className="px-6 py-10 text-center text-xs text-zinc-500">
+            No customer orders received yet. Place an order from the Wardrobe Bag to test live inventory decrement and order tracking.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-zinc-200 bg-alabaster/60 text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
+                <tr>
+                  <th className="px-5 py-3">Order #</th>
+                  <th className="px-4 py-3">Customer</th>
+                  <th className="px-4 py-3">Items Purchased</th>
+                  <th className="px-4 py-3">Total</th>
+                  <th className="px-4 py-3">Date</th>
+                  <th className="px-5 py-3">Fulfillment Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-100">
+                {orders.map((order) => (
+                  <tr key={order.id} className="hover:bg-ivory/60">
+                    <td className="whitespace-nowrap px-5 py-3 font-semibold text-charcoal">
+                      {order.orderNumber}
+                    </td>
+                    <td className="px-4 py-3">
+                      <p className="font-medium text-charcoal">{order.customerName}</p>
+                      <p className="text-[11px] text-zinc-500">{order.customerEmail}</p>
+                      <p className="max-w-xs truncate text-[11px] text-zinc-400">
+                        {order.shippingAddress}
+                      </p>
+                    </td>
+                    <td className="px-4 py-3">
+                      <ul className="space-y-0.5 text-[11px] text-zinc-700">
+                        {order.items.map((item) => (
+                          <li key={item.id}>
+                            {item.name} ({item.size}) × {item.quantity}
+                          </li>
+                        ))}
+                      </ul>
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 font-semibold text-charcoal">
+                      ${order.total.toFixed(2)}
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 text-zinc-500">
+                      {new Date(order.createdAt).toLocaleString()}
+                    </td>
+                    <td className="px-5 py-3">
+                      <select
+                        value={order.status}
+                        onChange={(e) =>
+                          handleUpdateOrderStatus(
+                            order.id,
+                            e.target.value as OrderStatus
+                          )
+                        }
+                        aria-label={`Order status for ${order.orderNumber}`}
+                        className="rounded-full border border-zinc-300 bg-ivory px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-charcoal focus:border-charcoal focus:outline-none"
+                      >
+                        {ORDER_STATUSES.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Audit Log Table */}

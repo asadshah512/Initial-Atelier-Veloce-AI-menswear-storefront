@@ -24,12 +24,35 @@ interface ProductDetailClientProps {
 
 const SIZES = ["S", "M", "L", "XL"];
 
-export function ProductDetailClient({ product }: ProductDetailClientProps) {
+export function ProductDetailClient({ product: initialProduct }: ProductDetailClientProps) {
   const { addItem } = useCart();
+  const [product, setProduct] = useState<ProductDTO>(initialProduct);
   const [selectedSize, setSelectedSize] = useState<string>("M");
   const [addedFeedback, setAddedFeedback] = useState(false);
   const [recData, setRecData] = useState<RecommendationResponse | null>(null);
   const [loadingRecs, setLoadingRecs] = useState(true);
+
+  useEffect(() => {
+    setProduct(initialProduct);
+  }, [initialProduct]);
+
+  useEffect(() => {
+    const onOrderPlaced = () => {
+      fetch("/api/products")
+        .then((res) => res.json())
+        .then((data) => {
+          if (Array.isArray(data.products)) {
+            const fresh = (data.products as ProductDTO[]).find(
+              (p) => p.slug === initialProduct.slug
+            );
+            if (fresh) setProduct(fresh);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("atelier-order-placed", onOrderPlaced);
+    return () => window.removeEventListener("atelier-order-placed", onOrderPlaced);
+  }, [initialProduct.slug]);
 
   useEffect(() => {
     let active = true;
