@@ -1,4 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
+import { getGeminiApiKey, getGeminiModelCandidates, isModelNotFoundError } from "./gemini";
 import type { ProductDTO, RecommendationResponse } from "./types";
 
 const COMPLEMENTARY_CATEGORY_MAP: Record<string, string[]> = {
@@ -107,9 +108,9 @@ export async function generateOutfitRecommendation(
   const recommendations = selectComplementaryProducts(anchor, catalog, 4);
 
   const fallbackNote = buildDeterministicStylistNote(anchor, recommendations);
-  const apiKey = process.env.GEMINI_API_KEY?.trim().replace(/^["']|["']$/g, "");
+  const apiKey = getGeminiApiKey();
 
-  if (!apiKey || apiKey === "your-gemini-api-key-here") {
+  if (!apiKey) {
     return {
       recommendations,
       stylistNote: fallbackNote,
@@ -132,15 +133,21 @@ ${piecesSummary}
 
 Write a concise, authoritative 2-3 sentence Stylist Note explaining WHY the textures, color palette, and formality levels of these pieces harmonize together. Mention at least two specific paired items by name. Keep the tone editorial, warm, and crisp—no bullet points, no markdown headings.`;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingBudget: 0 },
-      },
-    });
+    const candidates = await getGeminiModelCandidates(ai);
+    let text: string | undefined;
 
-    const text = response.text?.trim();
+    for (const model of candidates.slice(0, 4)) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+        });
+        text = response.text?.trim();
+        if (text) break;
+      } catch (err) {
+        if (!isModelNotFoundError(err)) throw err;
+      }
+    }
     if (!text) {
       return {
         recommendations,

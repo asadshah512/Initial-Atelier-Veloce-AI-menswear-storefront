@@ -3,6 +3,7 @@ import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from "@goog
 import { getAllProducts } from "@/lib/store-data";
 import { selectComplementaryProducts } from "@/lib/recommendations";
 import { prisma, isDatabaseConfigured } from "@/lib/prisma";
+import { getGeminiApiKey, getGeminiModelCandidates, isModelNotFoundError } from "@/lib/gemini";
 import type { ProductDTO } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -85,7 +86,7 @@ const chatTools: FunctionDeclaration[] = [
   {
     name: "track_order",
     description:
-      "Look up live fulfillment status and items for a customer order using both the orderNumber (e.g. AV-123456-789) and customerEmail.",
+      "Look up live fulfillment status and items for a customer order using the orderNumber (e.g. AV-123456-789) and optionally customerEmail.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -95,10 +96,10 @@ const chatTools: FunctionDeclaration[] = [
         },
         email: {
           type: Type.STRING,
-          description: "Customer confirmation email address",
+          description: "Optional customer confirmation email address",
         },
       },
-      required: ["orderNumber", "email"],
+      required: ["orderNumber"],
     },
   },
 ];
@@ -224,11 +225,11 @@ async function executeChatTool(
   if (name === "track_order") {
     const orderNumber = String(args.orderNumber ?? "").trim().toUpperCase();
     const email = String(args.email ?? "").trim().toLowerCase();
-    if (!orderNumber || !email) {
+    if (!orderNumber) {
       return {
         result: {
           found: false,
-          message: "Ask the customer for both their order number and confirmation email, or direct them to /track-order.",
+          message: "Ask the customer for their order number (e.g. AV-123456-789) or direct them to /track-order.",
         },
         matchedProducts: [],
       };
@@ -243,7 +244,7 @@ async function executeChatTool(
       const order = await prisma.order.findFirst({
         where: {
           orderNumber: { equals: orderNumber, mode: "insensitive" },
-          customerEmail: { equals: email, mode: "insensitive" },
+          ...(email ? { customerEmail: { equals: email, mode: "insensitive" } } : {}),
         },
         include: { items: true },
       });
@@ -251,7 +252,7 @@ async function executeChatTool(
         return {
           result: {
             found: false,
-            message: `No order matched ${orderNumber} for ${email}. Suggest checking /track-order.`,
+            message: `No order matched ${orderNumber}${email ? ` for ${email}` : ""}. Suggest checking /track-order.`,
           },
           matchedProducts: [],
         };
@@ -264,6 +265,7 @@ async function executeChatTool(
           total: order.total,
           placedAt: order.createdAt.toISOString(),
           updatedAt: order.updatedAt.toISOString(),
+          trackingUrl: `/track-order?orderNumber=${encodeURIComponent(order.orderNumber)}`,
           items: order.items.map((i) => ({
             name: i.name,
             size: i.size,
@@ -284,12 +286,51 @@ async function executeChatTool(
   return { result: { error: `Unknown tool: ${name}` }, matchedProducts: [] };
 }
 
-function buildSmartFallbackReply(
+async function buildSmartFallbackReply(
   query: string,
   activeProduct: ProductDTO | undefined,
   catalog: ProductDTO[]
-): { text: string; products: ProductDTO[] } {
+): Promise<{ text: string; products: ProductDTO[] }> {
   const q = query.toLowerCase();
+
+  // Check if user is asking about a specific order number like AV-735837-354
+  const orderMatch = query.match(/\bAV-\d{4,8}-\d{2,4}\b/i);
+  if (orderMatch) {
+    const orderNum = orderMatch[0].toUpperCase();
+    const orderExec = await executeChatTool("track_order", { orderNumber: orderNum }, catalog);
+    const res = orderExec.result as {
+      found?: boolean;
+      orderNumber?: string;
+      status?: string;
+      total?: number;
+      placedAt?: string;
+      items?: { name: string; size: string; quantity: number }[];
+    };
+    if (res.found && res.orderNumber) {
+      const itemsText = (res.items ?? [])
+        .map((i) => `${i.name} (${i.size}) × ${i.quantity}`)
+        .join(", ");
+      return {
+        text: `Order #${res.orderNumber} is currently **${res.status}** (${itemsText} · Total $${Number(
+          res.total ?? 0
+        ).toFixed(2)}, placed ${new Date(
+          res.placedAt ?? Date.now()
+        ).toLocaleDateString()}). You can view the full 4-step fulfillment timeline on the Track Order page (/track-order).`,
+        products: [],
+      };
+    }
+    return {
+      text: `I could not find an order matching #${orderNum}. Please verify your order number and email on the Track Order page (/track-order).`,
+      products: [],
+    };
+  }
+
+  if (q.includes("track") || (q.includes("order") && q.includes("status"))) {
+    return {
+      text: "You can check live fulfillment progress anytime on our Track Order page (/track-order) using your order number (e.g. AV-...) and confirmation email, or share your order number right here.",
+      products: [],
+    };
+  }
 
   if (q.includes("return") || q.includes("ship") || q.includes("size") || q.includes("sizing")) {
     return {
@@ -407,8 +448,8 @@ export async function POST(request: NextRequest) {
 
     const lastUserMessage = messages[messages.length - 1]?.content ?? "";
 
-    const apiKey = process.env.GEMINI_API_KEY?.trim().replace(/^["']|["']$/g, "");
-    if (!apiKey || apiKey === "your-gemini-api-key-here") {
+    const apiKey = getGeminiApiKey();
+    if (!apiKey) {
       // Graceful fallback stream when API key is missing
       const matched = activeProduct
         ? selectComplementaryProducts(activeProduct, catalog, 3)
@@ -510,17 +551,37 @@ INSTRUCTIONS:
         const surfacedProducts = new Map<string, ProductDTO>();
 
         try {
-          // 1 tool-calling round (fast with thinkingBudget: 0) before final streamed answer
-          const response = await ai.models.generateContent({
-            model: "gemini-2.5-flash",
-            contents,
-            config: {
-              systemInstruction,
-              tools: [{ functionDeclarations: chatTools }],
-              temperature: 0.4,
-              thinkingConfig: { thinkingBudget: 0 },
-            },
-          });
+          const candidates = await getGeminiModelCandidates(ai);
+          let activeModel = candidates[0] ?? "gemini-2.5-flash";
+          let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+          let lastModelError: unknown;
+
+          for (const model of candidates.slice(0, 5)) {
+            try {
+              response = await ai.models.generateContent({
+                model,
+                contents,
+                config: {
+                  systemInstruction,
+                  tools: [{ functionDeclarations: chatTools }],
+                  temperature: 0.4,
+                },
+              });
+              activeModel = model;
+              break;
+            } catch (err) {
+              lastModelError = err;
+              if (!isModelNotFoundError(err)) {
+                throw err;
+              }
+            }
+          }
+
+          if (!response) {
+            throw lastModelError ?? new Error("No available Gemini model responded.");
+          }
+
+          send({ type: "model", model: activeModel });
 
           const functionCalls = response.functionCalls;
           if (!functionCalls || functionCalls.length === 0) {
@@ -543,7 +604,7 @@ INSTRUCTIONS:
             contents.push(modelContent);
           }
 
-          send({ type: "tool_status", label: "Checking live catalog & pricing..." });
+          send({ type: "tool_status", label: "Checking live catalog, pricing & orders..." });
 
           const responseParts = await Promise.all(
             functionCalls.map(async (call) => {
@@ -577,14 +638,13 @@ INSTRUCTIONS:
             });
           }
 
-          // Stream final natural-language answer
+          // Stream final natural-language answer using the verified working model
           const streamResult = await ai.models.generateContentStream({
-            model: "gemini-2.5-flash",
+            model: activeModel,
             contents,
             config: {
               systemInstruction,
               temperature: 0.4,
-              thinkingConfig: { thinkingBudget: 0 },
             },
           });
 
@@ -601,7 +661,7 @@ INSTRUCTIONS:
           controller.close();
         } catch (err) {
           console.error("Gemini chat stream error:", err);
-          const fallback = buildSmartFallbackReply(lastUserMessage, activeProduct, catalog);
+          const fallback = await buildSmartFallbackReply(lastUserMessage, activeProduct, catalog);
           const errDetail = err instanceof Error ? err.message : "Gemini request failed";
           send({
             type: "warning",

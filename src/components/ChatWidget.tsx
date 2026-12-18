@@ -120,10 +120,13 @@ export function ChatWidget() {
               text?: string;
               label?: string;
               message?: string;
+              model?: string;
               products?: ProductDTO[];
             };
 
-            if (event.type === "tool_status" && event.label) {
+            if (event.type === "model" && event.model) {
+              setWarning(null);
+            } else if (event.type === "tool_status" && event.label) {
               setToolStatus(event.label);
             } else if (event.type === "warning" && event.message) {
               setWarning(event.message);
