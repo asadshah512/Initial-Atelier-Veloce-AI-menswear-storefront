@@ -90,7 +90,9 @@ export function ChatWidget() {
         body: JSON.stringify({
           sessionId,
           currentSlug,
-          messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
+          messages: nextHistory
+            .filter((m) => m.id !== "welcome" && m.content.trim().length > 0)
+            .map((m) => ({ role: m.role, content: m.content })),
         }),
       });
 

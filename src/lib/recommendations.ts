@@ -107,7 +107,7 @@ export async function generateOutfitRecommendation(
   const recommendations = selectComplementaryProducts(anchor, catalog, 4);
 
   const fallbackNote = buildDeterministicStylistNote(anchor, recommendations);
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim().replace(/^["']|["']$/g, "");
 
   if (!apiKey || apiKey === "your-gemini-api-key-here") {
     return {
@@ -135,6 +135,9 @@ Write a concise, authoritative 2-3 sentence Stylist Note explaining WHY the text
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
       contents: prompt,
+      config: {
+        thinkingConfig: { thinkingBudget: 0 },
+      },
     });
 
     const text = response.text?.trim();

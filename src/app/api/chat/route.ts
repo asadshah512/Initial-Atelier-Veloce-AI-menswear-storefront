@@ -6,6 +6,7 @@ import { prisma, isDatabaseConfigured } from "@/lib/prisma";
 import type { ProductDTO } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 interface IncomingMessage {
   role: "user" | "assistant";
@@ -204,6 +205,66 @@ function executeChatTool(
   return { result: { error: `Unknown tool: ${name}` }, matchedProducts: [] };
 }
 
+function buildSmartFallbackReply(
+  query: string,
+  activeProduct: ProductDTO | undefined,
+  catalog: ProductDTO[]
+): { text: string; products: ProductDTO[] } {
+  const q = query.toLowerCase();
+
+  if (q.includes("return") || q.includes("ship") || q.includes("size") || q.includes("sizing")) {
+    return {
+      text: "We offer complimentary express shipping on orders over $250 (otherwise $15 flat courier, 2–3 business days) and 14-day free tailored returns. Sizing runs S (Chest 36–38\"), M (39–41\"), L (42–44\"), and XL (45–47\").",
+      products: activeProduct ? [activeProduct] : [],
+    };
+  }
+
+  const matched = executeChatTool("search_catalog", { query }, catalog).matchedProducts;
+  const target = activeProduct ?? matched[0];
+
+  if ((q.includes("pair") || q.includes("match") || q.includes("outfit") || q.includes("wear")) && target) {
+    const recs = selectComplementaryProducts(target, catalog, 3);
+    return {
+      text: `To complement the ${target.name} ($${target.currentPrice.toFixed(0)}), I recommend pairing it with ${recs.map((r) => `${r.name} ($${r.currentPrice.toFixed(0)})`).join(", ")}.`,
+      products: recs,
+    };
+  }
+
+  if ((q.includes("price") || q.includes("compare") || q.includes("market") || q.includes("cheaper")) && target) {
+    const comps = target.competitorPrices;
+    const lowestComp = comps.length > 0 ? Math.min(...comps.map((c) => c.price)) : null;
+    const compSummary = comps.map((c) => `${c.competitorName} at $${c.price.toFixed(0)}`).join(", ");
+    const diffText =
+      lowestComp !== null && target.currentPrice < lowestComp
+        ? `saving you $${(lowestComp - target.currentPrice).toFixed(0)} vs. the lowest competitor`
+        : "priced competitively within our quality margin guardrails";
+    return {
+      text: `Our ${target.name} is currently $${target.currentPrice.toFixed(2)} (${target.stock} in stock)${compSummary ? ` compared against ${compSummary}` : ""} — ${diffText}.`,
+      products: [target],
+    };
+  }
+
+  if (matched.length > 0) {
+    return {
+      text: `Here are the live in-stock pieces matching your request: ${matched
+        .map((m) => `${m.name} ($${m.currentPrice.toFixed(0)}, ${m.stock} left)`)
+        .join(", ")}.`,
+      products: matched,
+    };
+  }
+
+  const fallbackProducts = activeProduct
+    ? selectComplementaryProducts(activeProduct, catalog, 3)
+    : catalog.slice(0, 3);
+
+  return {
+    text: activeProduct
+      ? `You are viewing the ${activeProduct.name} ($${activeProduct.currentPrice.toFixed(0)}, ${activeProduct.stock} in stock). Here are three complementary pieces from our live catalog.`
+      : `Here are three featured pieces from our live menswear catalog. Ask about any garment's price comparison, stock, or outfit pairings.`,
+    products: fallbackProducts,
+  };
+}
+
 async function persistChatTurn(
   sessionId: string | undefined,
   currentSlug: string | undefined,
@@ -260,7 +321,7 @@ export async function POST(request: NextRequest) {
 
     const lastUserMessage = messages[messages.length - 1]?.content ?? "";
 
-    const apiKey = process.env.GEMINI_API_KEY;
+    const apiKey = process.env.GEMINI_API_KEY?.trim().replace(/^["']|["']$/g, "");
     if (!apiKey || apiKey === "your-gemini-api-key-here") {
       // Graceful fallback stream when API key is missing
       const matched = activeProduct
@@ -321,10 +382,35 @@ INSTRUCTIONS:
 - Never invent stock counts, prices, or SKUs outside the live catalog.
 - Keep responses concise, tailored, and helpful (2-4 sentences unless detailed comparison is requested).`;
 
-    const contents: Content[] = messages.slice(-10).map((m) => ({
-      role: m.role === "assistant" ? "model" : "user",
-      parts: [{ text: m.content }],
-    }));
+    // Gemini API requires contents to start with a 'user' turn and alternate user/model
+    const rawContents: Content[] = messages
+      .filter((m) => m.content && m.content.trim().length > 0)
+      .slice(-12)
+      .map((m) => ({
+        role: m.role === "assistant" ? "model" : "user",
+        parts: [{ text: m.content.trim() }],
+      }));
+
+    while (rawContents.length > 0 && rawContents[0].role !== "user") {
+      rawContents.shift();
+    }
+
+    const contents: Content[] = [];
+    for (const turn of rawContents) {
+      const prev = contents[contents.length - 1];
+      if (prev && prev.role === turn.role && prev.parts && turn.parts) {
+        prev.parts.push(...turn.parts);
+      } else {
+        contents.push(turn);
+      }
+    }
+
+    if (contents.length === 0) {
+      return new Response(JSON.stringify({ error: "A user message is required" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
 
     const ai = new GoogleGenAI({ apiKey });
 
@@ -337,65 +423,63 @@ INSTRUCTIONS:
         const surfacedProducts = new Map<string, ProductDTO>();
 
         try {
-          // Up to 2 tool-calling rounds before final streamed answer
-          for (let round = 0; round < 2; round++) {
-            const response = await ai.models.generateContent({
-              model: "gemini-2.5-flash",
-              contents,
-              config: {
-                systemInstruction,
-                tools: [{ functionDeclarations: chatTools }],
-                temperature: 0.4,
-              },
-            });
+          // 1 tool-calling round (fast with thinkingBudget: 0) before final streamed answer
+          const response = await ai.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents,
+            config: {
+              systemInstruction,
+              tools: [{ functionDeclarations: chatTools }],
+              temperature: 0.4,
+              thinkingConfig: { thinkingBudget: 0 },
+            },
+          });
 
-            const functionCalls = response.functionCalls;
-            if (!functionCalls || functionCalls.length === 0) {
-              // No tool call needed — emit text directly in clean chunks if already generated
-              const directText = response.text ?? "";
-              if (directText) {
-                fullAssistantText = directText;
-                const chunks = directText.match(/[\s\S]{1,36}/g) ?? [directText];
-                for (const chunk of chunks) {
-                  send({ type: "delta", text: chunk });
-                }
+          const functionCalls = response.functionCalls;
+          if (!functionCalls || functionCalls.length === 0) {
+            const directText = response.text ?? "";
+            if (directText) {
+              fullAssistantText = directText;
+              const chunks = directText.match(/[\s\S]{1,36}/g) ?? [directText];
+              for (const chunk of chunks) {
+                send({ type: "delta", text: chunk });
               }
-              send({ type: "done" });
-              await persistChatTurn(sessionId, currentSlug, lastUserMessage, fullAssistantText);
-              controller.close();
-              return;
             }
-
-            // Append model's tool call content to conversation history
-            const modelContent = response.candidates?.[0]?.content;
-            if (modelContent) {
-              contents.push(modelContent);
-            }
-
-            send({ type: "tool_status", label: "Checking live catalog & pricing..." });
-
-            const responseParts = functionCalls.map((call) => {
-              const exec = executeChatTool(
-                call.name ?? "",
-                (call.args ?? {}) as Record<string, unknown>,
-                catalog
-              );
-              for (const prod of exec.matchedProducts) {
-                surfacedProducts.set(prod.id, prod);
-              }
-              return {
-                functionResponse: {
-                  name: call.name ?? "",
-                  response: exec.result,
-                },
-              };
-            });
-
-            contents.push({
-              role: "user",
-              parts: responseParts,
-            });
+            send({ type: "done" });
+            await persistChatTurn(sessionId, currentSlug, lastUserMessage, fullAssistantText);
+            controller.close();
+            return;
           }
+
+          const modelContent = response.candidates?.[0]?.content;
+          if (modelContent) {
+            contents.push(modelContent);
+          }
+
+          send({ type: "tool_status", label: "Checking live catalog & pricing..." });
+
+          const responseParts = functionCalls.map((call) => {
+            const exec = executeChatTool(
+              call.name ?? "",
+              (call.args ?? {}) as Record<string, unknown>,
+              catalog
+            );
+            for (const prod of exec.matchedProducts) {
+              surfacedProducts.set(prod.id, prod);
+            }
+            return {
+              functionResponse: {
+                ...(call.id ? { id: call.id } : {}),
+                name: call.name ?? "",
+                response: exec.result,
+              },
+            };
+          });
+
+          contents.push({
+            role: "user",
+            parts: responseParts,
+          });
 
           if (surfacedProducts.size > 0) {
             send({
@@ -411,6 +495,7 @@ INSTRUCTIONS:
             config: {
               systemInstruction,
               temperature: 0.4,
+              thinkingConfig: { thinkingBudget: 0 },
             },
           });
 
@@ -427,10 +512,16 @@ INSTRUCTIONS:
           controller.close();
         } catch (err) {
           console.error("Gemini chat stream error:", err);
+          const fallback = buildSmartFallbackReply(lastUserMessage, activeProduct, catalog);
+          const errDetail = err instanceof Error ? err.message : "Gemini request failed";
           send({
-            type: "delta",
-            text: "I apologize — our AI concierge encountered a temporary connection issue. Please try again in a moment, or check our live catalog directly.",
+            type: "warning",
+            message: `Live AI unavailable (${errDetail.slice(0, 90)}) — showing catalog concierge fallback.`,
           });
+          if (fallback.products.length > 0) {
+            send({ type: "products", products: fallback.products });
+          }
+          send({ type: "delta", text: fallback.text });
           send({ type: "done" });
           controller.close();
         }
