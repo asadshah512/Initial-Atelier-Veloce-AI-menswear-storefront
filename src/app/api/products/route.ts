@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAllProducts } from "@/lib/store-data";
 import { prisma, isDatabaseConfigured } from "@/lib/prisma";
 import { verifyAdminRequest } from "@/lib/admin-auth";
+import { computeMinMarginFloor, roundCents } from "@/lib/pricing";
 
 export const dynamic = "force-dynamic";
 
@@ -35,40 +36,120 @@ export async function PATCH(request: NextRequest) {
 
   try {
     const body = await request.json();
-    const { productId, autoPricingEnabled, minMarginPercent, maxPriceCap, stock } =
-      body as {
-        productId?: string;
-        autoPricingEnabled?: boolean;
-        minMarginPercent?: number;
-        maxPriceCap?: number;
-        stock?: number;
-      };
+    const {
+      productId,
+      autoPricingEnabled,
+      minMarginPercent,
+      maxPriceCap,
+      currentPrice,
+      stock,
+    } = body as {
+      productId?: string;
+      autoPricingEnabled?: boolean;
+      minMarginPercent?: number;
+      maxPriceCap?: number;
+      currentPrice?: number;
+      stock?: number;
+    };
 
     if (!productId) {
       return NextResponse.json({ error: "productId is required" }, { status: 400 });
+    }
+
+    const existing = await prisma.product.findUnique({
+      where: { id: productId },
+      include: { competitorPrices: { orderBy: { price: "asc" } } },
+    });
+
+    if (!existing) {
+      return NextResponse.json({ error: "Product not found" }, { status: 404 });
     }
 
     const updateData: Record<string, unknown> = {};
     if (typeof autoPricingEnabled === "boolean") {
       updateData.autoPricingEnabled = autoPricingEnabled;
     }
-    if (typeof minMarginPercent === "number" && minMarginPercent >= 0 && minMarginPercent <= 200) {
+
+    let effectiveMinMargin = existing.minMarginPercent;
+    if (
+      typeof minMarginPercent === "number" &&
+      Number.isFinite(minMarginPercent) &&
+      minMarginPercent >= 0 &&
+      minMarginPercent <= 200
+    ) {
+      effectiveMinMargin = minMarginPercent;
       updateData.minMarginPercent = minMarginPercent;
     }
-    if (typeof maxPriceCap === "number" && maxPriceCap > 0) {
-      updateData.maxPriceCap = maxPriceCap;
+
+    if (typeof maxPriceCap === "number" && Number.isFinite(maxPriceCap) && maxPriceCap > 0) {
+      updateData.maxPriceCap = roundCents(maxPriceCap);
     }
-    if (typeof stock === "number" && stock >= 0) {
+
+    if (typeof stock === "number" && Number.isFinite(stock) && stock >= 0) {
       updateData.stock = Math.floor(stock);
     }
 
-    const updated = await prisma.product.update({
-      where: { id: productId },
-      data: updateData,
-      include: { competitorPrices: { orderBy: { price: "asc" } } },
+    let manualPriceChanged = false;
+    let roundedNewPrice = existing.currentPrice;
+
+    if (typeof currentPrice === "number" && Number.isFinite(currentPrice)) {
+      roundedNewPrice = roundCents(currentPrice);
+      const minFloor = computeMinMarginFloor(existing.costPrice, effectiveMinMargin);
+
+      if (roundedNewPrice < minFloor) {
+        return NextResponse.json(
+          {
+            error: `Price ($${roundedNewPrice.toFixed(2)}) cannot be below the ${effectiveMinMargin}% minimum margin floor ($${minFloor.toFixed(2)}).`,
+          },
+          { status: 400 }
+        );
+      }
+
+      if (Math.abs(roundedNewPrice - existing.currentPrice) >= 0.01) {
+        updateData.currentPrice = roundedNewPrice;
+        manualPriceChanged = true;
+      }
+    }
+
+    const lowestComp =
+      existing.competitorPrices.length > 0
+        ? Math.min(...existing.competitorPrices.map((c) => c.price))
+        : null;
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const prod = await tx.product.update({
+        where: { id: productId },
+        data: updateData,
+        include: { competitorPrices: { orderBy: { price: "asc" } } },
+      });
+
+      if (manualPriceChanged) {
+        await tx.priceLog.create({
+          data: {
+            productId: existing.id,
+            oldPrice: existing.currentPrice,
+            newPrice: roundedNewPrice,
+            competitorPrice: lowestComp,
+            triggerType: "MANUAL",
+            reason: "Manual price override in Admin Dashboard",
+          },
+        });
+      }
+
+      return prod;
     });
 
-    return NextResponse.json({ product: updated });
+    return NextResponse.json({
+      product: {
+        ...updated,
+        createdAt: updated.createdAt.toISOString(),
+        updatedAt: updated.updatedAt.toISOString(),
+        competitorPrices: updated.competitorPrices.map((cp) => ({
+          ...cp,
+          updatedAt: cp.updatedAt.toISOString(),
+        })),
+      },
+    });
   } catch (error) {
     console.error("PATCH /api/products error:", error);
     return NextResponse.json(

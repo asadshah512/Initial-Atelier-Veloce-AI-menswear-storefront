@@ -2,6 +2,7 @@
 
 import { useState, useMemo } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Lock,
   RefreshCw,
@@ -15,6 +16,9 @@ import {
   Activity,
   DollarSign,
   Package,
+  Pencil,
+  Check,
+  X,
 } from "lucide-react";
 import type {
   OrderDTO,
@@ -47,6 +51,7 @@ export function AdminDashboardClient({
   usingFallback: initialUsingFallback,
   dbError: initialDbError,
 }: AdminDashboardClientProps) {
+  const router = useRouter();
   const [passcode, setPasscode] = useState("");
   const [authenticated, setAuthenticated] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -61,6 +66,12 @@ export function AdminDashboardClient({
   const [busyAction, setBusyAction] = useState<
     "simulate" | "reprice" | "setup" | null
   >(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftStock, setDraftStock] = useState<string>("");
+  const [draftPrice, setDraftPrice] = useState<string>("");
+  const [draftCap, setDraftCap] = useState<string>("");
+  const [draftAutoPricing, setDraftAutoPricing] = useState<boolean>(true);
+  const [savingRowId, setSavingRowId] = useState<string | null>(null);
   const [bannerMessage, setBannerMessage] = useState<{
     type: "success" | "error";
     text: string;
@@ -222,6 +233,80 @@ export function AdminDashboardClient({
       });
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const startEditingRow = (product: ProductDTO) => {
+    setEditingId(product.id);
+    setDraftStock(String(product.stock));
+    setDraftPrice(product.currentPrice.toFixed(2));
+    setDraftCap(product.maxPriceCap.toFixed(0));
+    setDraftAutoPricing(product.autoPricingEnabled);
+    setBannerMessage(null);
+  };
+
+  const cancelEditingRow = () => {
+    setEditingId(null);
+  };
+
+  const saveEditingRow = async (product: ProductDTO) => {
+    const parsedStock = Number(draftStock);
+    const parsedPrice = Number(draftPrice);
+    const parsedCap = Number(draftCap);
+
+    if (!Number.isFinite(parsedStock) || parsedStock < 0) {
+      setBannerMessage({ type: "error", text: "Stock units must be 0 or greater." });
+      return;
+    }
+    if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+      setBannerMessage({ type: "error", text: "Price must be greater than $0." });
+      return;
+    }
+    if (!Number.isFinite(parsedCap) || parsedCap <= 0) {
+      setBannerMessage({ type: "error", text: "Max price cap must be greater than $0." });
+      return;
+    }
+
+    setSavingRowId(product.id);
+    setBannerMessage(null);
+
+    try {
+      const res = await fetch("/api/products", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "x-admin-passcode": passcode,
+        },
+        body: JSON.stringify({
+          productId: product.id,
+          stock: Math.floor(parsedStock),
+          currentPrice: parsedPrice,
+          maxPriceCap: parsedCap,
+          autoPricingEnabled: draftAutoPricing,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error ?? "Failed to update SKU");
+      }
+
+      setProducts((prev) =>
+        prev.map((p) => (p.id === product.id ? (data.product as ProductDTO) : p))
+      );
+      setEditingId(null);
+      await refreshData();
+      router.refresh();
+      setBannerMessage({
+        type: "success",
+        text: `Updated ${product.name}: $${parsedPrice.toFixed(2)}, ${Math.floor(parsedStock)} units, ${draftAutoPricing ? "ACTIVE" : "PAUSED"}.`,
+      });
+    } catch (err) {
+      setBannerMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Failed to save changes",
+      });
+    } finally {
+      setSavingRowId(null);
     }
   };
 
@@ -549,10 +634,13 @@ export function AdminDashboardClient({
 
       {/* Product Pricing Matrix Table */}
       <div className="mt-8 overflow-hidden rounded-2xl border border-zinc-200 bg-white">
-        <div className="border-b border-zinc-200 px-6 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-6 py-4">
           <h2 className="font-serif text-2xl font-medium text-charcoal">
             Live Catalog &amp; Competitor Price Matrix
           </h2>
+          <p className="text-xs text-zinc-500">
+            Click any SKU&apos;s <span className="font-medium text-charcoal">Edit</span> button (or status pill) to update units, price, cap, or active status
+          </p>
         </div>
 
         <div className="overflow-x-auto">
@@ -566,10 +654,13 @@ export function AdminDashboardClient({
                 <th className="px-4 py-3.5">Margin</th>
                 <th className="px-4 py-3.5">Lowest Competitor</th>
                 <th className="px-4 py-3.5">Auto-Price</th>
+                <th className="px-5 py-3.5 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-100">
               {products.map((product) => {
+                const isEditing = editingId === product.id;
+                const isSaving = savingRowId === product.id;
                 const floor = computeMinMarginFloor(
                   product.costPrice,
                   product.minMarginPercent
@@ -580,13 +671,19 @@ export function AdminDashboardClient({
                         cur.price < min.price ? cur : min
                       )
                     : null;
+                const effectivePrice = isEditing
+                  ? Number(draftPrice) || product.currentPrice
+                  : product.currentPrice;
                 const marginPct =
-                  ((product.currentPrice - product.costPrice) /
-                    product.currentPrice) *
-                  100;
+                  effectivePrice > 0
+                    ? ((effectivePrice - product.costPrice) / effectivePrice) * 100
+                    : 0;
 
                 return (
-                  <tr key={product.id} className="hover:bg-ivory/60">
+                  <tr
+                    key={product.id}
+                    className={isEditing ? "bg-alabaster/50" : "hover:bg-ivory/60"}
+                  >
                     <td className="px-5 py-3.5">
                       <div className="flex items-center gap-2">
                         <div>
@@ -597,22 +694,57 @@ export function AdminDashboardClient({
                             <span>{product.name}</span>
                             <ExternalLink className="h-3 w-3 text-zinc-400" />
                           </Link>
-                          <p className="text-[11px] text-zinc-400">
-                            {product.category} · Base ${product.basePrice.toFixed(0)} · Cap ${product.maxPriceCap.toFixed(0)}
-                          </p>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
+                            <span>
+                              {product.category} · Base ${product.basePrice.toFixed(0)} · Cap
+                            </span>
+                            {isEditing ? (
+                              <input
+                                type="number"
+                                min="1"
+                                step="1"
+                                value={draftCap}
+                                onChange={(e) => setDraftCap(e.target.value)}
+                                aria-label={`Max price cap for ${product.name}`}
+                                className="w-16 rounded border border-zinc-300 bg-white px-1.5 py-0.5 text-[11px] text-charcoal focus:border-charcoal focus:outline-none"
+                              />
+                            ) : (
+                              <span>${product.maxPriceCap.toFixed(0)}</span>
+                            )}
+                          </div>
                         </div>
                       </div>
                     </td>
                     <td className="px-4 py-3.5">
-                      <span
-                        className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                          product.stock <= 3
-                            ? "bg-amber-100 text-amber-800"
-                            : "bg-zinc-100 text-zinc-700"
-                        }`}
-                      >
-                        {product.stock} units
-                      </span>
+                      {isEditing ? (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={draftStock}
+                            onChange={(e) => setDraftStock(e.target.value)}
+                            aria-label={`Stock units for ${product.name}`}
+                            className="w-16 rounded-lg border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-charcoal focus:border-charcoal focus:outline-none"
+                          />
+                          <span className="text-[11px] text-zinc-500">units</span>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => !usingFallback && startEditingRow(product)}
+                          title="Click to edit stock units"
+                          className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-80 ${
+                            product.stock === 0
+                              ? "bg-red-100 text-red-800"
+                              : product.stock <= 3
+                                ? "bg-amber-100 text-amber-800"
+                                : "bg-zinc-100 text-zinc-700"
+                          }`}
+                        >
+                          {product.stock} units
+                        </button>
+                      )}
                     </td>
                     <td className="px-4 py-3.5 text-zinc-600">
                       ${product.costPrice.toFixed(0)} /{" "}
@@ -621,9 +753,29 @@ export function AdminDashboardClient({
                       </span>
                     </td>
                     <td className="px-4 py-3.5">
-                      <span className="text-sm font-semibold text-charcoal">
-                        ${product.currentPrice.toFixed(2)}
-                      </span>
+                      {isEditing ? (
+                        <div className="flex items-center gap-1">
+                          <span className="text-zinc-500">$</span>
+                          <input
+                            type="number"
+                            min={floor}
+                            step="0.01"
+                            value={draftPrice}
+                            onChange={(e) => setDraftPrice(e.target.value)}
+                            aria-label={`Current price for ${product.name}`}
+                            className="w-24 rounded-lg border border-zinc-300 bg-white px-2 py-1 text-xs font-semibold text-charcoal focus:border-charcoal focus:outline-none"
+                          />
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => !usingFallback && startEditingRow(product)}
+                          title="Click to edit price"
+                          className="text-sm font-semibold text-charcoal hover:text-brass"
+                        >
+                          ${product.currentPrice.toFixed(2)}
+                        </button>
+                      )}
                     </td>
                     <td className="px-4 py-3.5">
                       <span className="font-medium text-emerald-800">
@@ -645,18 +797,67 @@ export function AdminDashboardClient({
                       )}
                     </td>
                     <td className="px-4 py-3.5">
-                      <button
-                        type="button"
-                        onClick={() => toggleAutoPricing(product)}
-                        disabled={usingFallback}
-                        className={`rounded-full px-3 py-1 text-[10px] font-semibold uppercase tracking-wider transition-colors ${
-                          product.autoPricingEnabled
-                            ? "bg-emerald-900 text-emerald-50"
-                            : "bg-zinc-200 text-zinc-600"
-                        }`}
-                      >
-                        {product.autoPricingEnabled ? "Active" : "Paused"}
-                      </button>
+                      {isEditing ? (
+                        <button
+                          type="button"
+                          onClick={() => setDraftAutoPricing((v) => !v)}
+                          className={`rounded-full px-3 py-1 text-[10px] font-semibold uppercase tracking-wider transition-colors ${
+                            draftAutoPricing
+                              ? "bg-emerald-900 text-emerald-50"
+                              : "bg-zinc-200 text-zinc-600"
+                          }`}
+                        >
+                          {draftAutoPricing ? "Active" : "Paused"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => toggleAutoPricing(product)}
+                          disabled={usingFallback}
+                          className={`rounded-full px-3 py-1 text-[10px] font-semibold uppercase tracking-wider transition-colors ${
+                            product.autoPricingEnabled
+                              ? "bg-emerald-900 text-emerald-50"
+                              : "bg-zinc-200 text-zinc-600"
+                          }`}
+                        >
+                          {product.autoPricingEnabled ? "Active" : "Paused"}
+                        </button>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap px-5 py-3.5 text-right">
+                      {isEditing ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => saveEditingRow(product)}
+                            disabled={isSaving}
+                            aria-label="Save row"
+                            className="inline-flex items-center gap-1 rounded-full bg-charcoal px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-ivory hover:bg-obsidian disabled:opacity-50"
+                          >
+                            <Check className="h-3 w-3" />
+                            <span>{isSaving ? "Saving" : "Save"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={cancelEditingRow}
+                            disabled={isSaving}
+                            aria-label="Cancel edit"
+                            className="inline-flex items-center rounded-full border border-zinc-300 bg-white p-1 text-zinc-600 hover:text-charcoal"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => startEditingRow(product)}
+                          disabled={usingFallback}
+                          className="inline-flex items-center gap-1 rounded-full border border-zinc-300 bg-white px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-700 transition-colors hover:border-charcoal hover:text-charcoal disabled:opacity-40"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>Edit</span>
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
